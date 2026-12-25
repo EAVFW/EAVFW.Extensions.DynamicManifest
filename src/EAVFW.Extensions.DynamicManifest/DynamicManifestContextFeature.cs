@@ -144,7 +144,7 @@ namespace EAVFW.Extensions.DynamicManifest
             //    .FirstOrDefaultAsync();
 
             var documentVersion = document.GetVersion();
-            if (DocumentVersion == documentVersion)
+            if (Manifest != null && DocumentVersion == documentVersion)
             {
                 return;
             }
