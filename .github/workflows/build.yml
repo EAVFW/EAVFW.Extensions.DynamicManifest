@@ -28,7 +28,7 @@ jobs:
         run: dotnet build -o ../build/ -c Release --no-restore -m:1
 
       - name: Archive build to artifacts
-        uses: actions/upload-artifact@v2
+        uses: actions/upload-artifact@v4
         with:
           name: build
           path: |
