@@ -1,12 +1,11 @@
 using EAVFramework;
+using EAVFramework.DataSources;
 using EAVFramework.Endpoints;
 using EAVFramework.Extensions;
 using EAVFW.Extensions.Documents;
 using EAVFW.Extensions.Manifest.SDK;
 using ExpressionEngine;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Infrastructure;
-using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json.Linq;
@@ -18,7 +17,6 @@ using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using WorkflowEngine.Core;
 using static Microsoft.EntityFrameworkCore.DbLoggerCategory.Database;
@@ -50,48 +48,8 @@ namespace EAVFW.Extensions.DynamicManifest
             _expressionEngine = expressionEngine;
         }
 
-        public string TransformExtendedPropertyQuery(string originalSql)
-        {
-            // Updated regex to capture the description parameter
-            var regex = new Regex(@"EXEC\s+sp_addextendedproperty\s+'MS_Description',\s+([^,]+),\s+'SCHEMA',\s+N'([^']+)',\s+'TABLE',\s+N'([^']+)',\s+'COLUMN',\s+N'([^']+)'\s*;");
-
-            return regex.Replace(originalSql, match =>
-            {
-                string description = match.Groups[1].Value;  // Capture the description parameter
-                string schema = match.Groups[2].Value;
-                string tableName = match.Groups[3].Value;
-                string columnName = match.Groups[4].Value;
-
-                return $@"
-IF NOT EXISTS (
-    SELECT NULL 
-    FROM SYS.EXTENDED_PROPERTIES 
-    WHERE [major_id] = OBJECT_ID('{schema}.{tableName}') 
-    AND [name] = N'MS_Description' 
-    AND [minor_id] = (
-        SELECT [column_id] 
-        FROM SYS.COLUMNS 
-        WHERE [name] = '{columnName}' 
-        AND [object_id] = OBJECT_ID('{schema}.{tableName}')
-    )
-)
-BEGIN
-    EXEC sp_addextendedproperty 
-        'MS_Description', {description}, 
-        'SCHEMA', N'{schema}', 
-        'TABLE', N'{tableName}', 
-        'COLUMN', N'{columnName}';
-END
-ELSE
-BEGIN
-    EXEC sp_updateextendedproperty 
-        'MS_Description', {description}, 
-        'SCHEMA', N'{schema}', 
-        'TABLE', N'{tableName}', 
-        'COLUMN', N'{columnName}';
-END";
-            });
-        }
+        public string TransformExtendedPropertyQuery(string originalSql) =>
+            SqlServerDynamicManifestDatabase.TransformExtendedPropertyQuery(originalSql);
 
         public async ValueTask PublishAsync(
             Guid id, string identityid, bool enrich, bool runscript)
@@ -129,49 +87,15 @@ END";
                 await conn.OpenAsync();
 
 
-            try
-            {
-                ///Fix old
-                {
-
-                    if (!string.IsNullOrEmpty(feat.SchemaName))
-                    {
-                        using var cmd = conn.CreateCommand();
-                        cmd.CommandText = $"UPDATE [{feat.SchemaName}].[__MigrationsHistory] SET [MigrationId] = '{feat.SchemaName}_1_0_0' WHERE[MigrationId] = '{feat.SchemaName}_Initial'";
-                        var r = await cmd.ExecuteNonQueryAsync();
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                //Swallow for none existing 
-            }
-
+            var database = DynamicManifestDatabase.For(context.Context.GetDataSource());
+            await database.PrepareAsync(context.Context, feat.SchemaName);
 
             context.Context.AddNewManifest(manifest);
           //  context.Context.EnsureModelCreated();
             //   await context.MigrateAsync();
 
 
-            var migrator = context.Context.Database.GetInfrastructure().GetRequiredService<IMigrator>();
-            var sqlscript = migrator.GenerateScript(options: MigrationsSqlGenerationOptions.Idempotent| MigrationsSqlGenerationOptions.Default| MigrationsSqlGenerationOptions.NoTransactions);
-
-            foreach (var sql in sqlscript.Split("GO"))
-            {
-
-                //regex to parse out EXEC sp_addextendedproperty 'MS_Description', @description, 'SCHEMA', N'BK-UC-RepTable001', 'TABLE', N'FormSubmissions', 'COLUMN', N'NumberField2';
-
-              
-
-
-                using var cmd = conn.CreateCommand();
-                cmd.CommandTimeout = 300;
-                cmd.CommandText = TransformExtendedPropertyQuery(sql);
-                //  await context.Context.Database.ExecuteSqlRawAsync(sql);
-
-
-                var r = await cmd.ExecuteNonQueryAsync();
-            }
+            var sqlscript = await database.MigrateAsync(context.Context, _logger);
 
             if (runscript)
             {
@@ -183,8 +107,9 @@ END";
 
                     if (entry is IHasAdminEmail adminemailRecord)
                     {
-                        var permis = _serviceProvider.GetRequiredService<IManifestPermissionGenerator>();
-                        var cmdTxt = await permis.CreateInitializationScript(JsonSerializer.Deserialize<ManifestDefinition>(manifest.ToString()), "systemusers");
+                        var permis = database.CreatePermissionGenerator(_serviceProvider);
+                        var definition = JsonSerializer.Deserialize<ManifestDefinition>(manifest.ToString());
+                        var cmdTxt = await permis.CreateInitializationScript(definition, database.GetSystemUsersTable(definition));
 
                         cmdTxt = cmdTxt.Replace("@DBName", conn.Database)
                             .Replace("@DBSchema", feat.SchemaName);
@@ -304,6 +229,7 @@ END";
 
 
         }
+
         public async ValueTask<object> ExecuteAsync(IRunContext context, IWorkflow workflow, IAction action)
         {
 

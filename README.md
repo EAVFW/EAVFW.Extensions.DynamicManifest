@@ -21,6 +21,9 @@ a dynamic manifest can be set up with publishing/authoring support within eavfw 
    services.AddDynamicManifest<DataModelProject,Document>();
 ```
 
+The tables of a dynamic manifest are kept in the same kind of database as the app, in a database schema of their own.
+That works on SQL Server and PostgreSQL. SQLite has no schemas, so a dynamic manifest is refused there.
+
 here is an example of configuration with ribbon for publishing:
 ```
 {

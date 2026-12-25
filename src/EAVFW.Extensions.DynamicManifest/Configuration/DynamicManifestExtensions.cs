@@ -1,4 +1,5 @@
 using EAVFramework;
+using EAVFramework.DataSources;
 using EAVFramework.Endpoints;
 using EAVFramework.Extensions;
 using EAVFW.Extensions.Documents;
@@ -202,10 +203,8 @@ namespace Microsoft.Extensions.DependencyInjection
                 var connStr = config.GetValue<string>("ConnectionStrings:ApplicationDb");
                 var feature = sp.GetRequiredService<TDynamicManifestContextFeature>();
 
-                optionsBuilder.UseSqlServer(feature.ConnectionString ?? connStr,
-                    x => x.MigrationsHistoryTable("__MigrationsHistory", feature.SchemaName).EnableRetryOnFailure()
-                        .CommandTimeout(180));
-
+                DynamicManifestDatabase.For(sp.GetRequiredService<TStaticContext>().GetDataSource())
+                    .Configure(optionsBuilder, feature.ConnectionString ?? connStr, feature.SchemaName);
 
                 optionsBuilder.EnableSensitiveDataLogging();
                 optionsBuilder.EnableDetailedErrors();

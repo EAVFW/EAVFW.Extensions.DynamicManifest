@@ -14,7 +14,9 @@ using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations.Schema;
+using System.Data;
 using System.IO;
+using System.Linq;
 using System.Runtime.Serialization;
 using System.Threading.Tasks;
 using JsonPropertyName = System.Text.Json.Serialization.JsonPropertyNameAttribute;
@@ -23,7 +25,10 @@ using ExpressionEngine;
 using EAVFramework.Endpoints;
 using EAVFW.Extensions.Manifest.SDK;
 using Microsoft.Extensions.Logging.Abstractions;
-using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore.Storage;
+using EAVFramework.DataSources;
+using EAVFramework.DataSources.PostgreSql;
+using EAVFramework.DataSources.SqlServer;
 
 namespace EAVFW.Extensions.DynamicManifest.UnitTests
 {
@@ -229,49 +234,21 @@ namespace EAVFW.Extensions.DynamicManifest.UnitTests
     [TestClass]
     public class UnitTest1
     {
-        private static async Task ExecuteCommand(SqlConnection connection, string cmd)
-        {
-            try
-            {
-
-
-                var command = new SqlCommand(cmd, connection);
-
-
-                SqlDataReader reader = await command.ExecuteReaderAsync();
-                try
-                {
-                    while (reader.Read())
-                    {
-
-
-                    }
-                }
-                finally
-                {
-                    // Always call Close when done reading.
-                    reader.Close();
-                }
-            }
-            catch (Exception ex)
-            {
-
-            }
-        }
-
+        /// <summary>
+        /// SQL Server on this machine, unless the environment has a <c>ConnectionStrings__ApplicationDB</c>
+        /// and says <c>DataSource=PostgreSql</c>. The database is created again by every test.
+        /// </summary>
+        private static IEAVDataSource GetDataSource(IConfiguration configuration) =>
+            configuration["DataSource"] == "PostgreSql" ? new PostgreSqlDataSource() : SqlServerDataSource.Instance;
 
         public async Task<(IServiceProvider, Guid, ClaimsPrincipal)> Setup()
         {
             var configuration = new ConfigurationBuilder()
-                .AddEnvironmentVariables()
                 .AddInMemoryCollection(new Dictionary<string, string>
                 {
-
                     ["ConnectionStrings:ApplicationDB"] = "Server=127.0.0.1; Initial Catalog=DynManifest; User ID=sa; Password=Bigs3cRet; TrustServerCertificate=True",
-                    ["ConnectionStrings:ApplicationDBMaster"] = "Server=127.0.0.1;  User ID=sa; Password=Bigs3cRet; TrustServerCertificate=True",
-
-
                 })
+                .AddEnvironmentVariables()
                 .Build();
 
             var services = new ServiceCollection();
@@ -305,7 +282,7 @@ namespace EAVFW.Extensions.DynamicManifest.UnitTests
             services.AddDbContext<DynamicContext>((sp, optionsBuilder) =>
             {
 
-                optionsBuilder.UseSqlServer("Name=ApplicationDB", x => x.MigrationsHistoryTable("__MigrationsHistory", "dbo"));
+                GetDataSource(configuration).Configure(optionsBuilder, configuration.GetConnectionString("ApplicationDB"), "dbo");
                 optionsBuilder.EnableSensitiveDataLogging();
                 optionsBuilder.EnableDetailedErrors();
 
@@ -317,24 +294,15 @@ namespace EAVFW.Extensions.DynamicManifest.UnitTests
 
             var rootServiceProvider = services.BuildServiceProvider();
 
-            using (var scope = rootServiceProvider.GetRequiredService<IServiceScopeFactory>().CreateScope())
+            var options = new DbContextOptionsBuilder<DbContext>();
+            GetDataSource(configuration).Configure(options, configuration.GetConnectionString("ApplicationDB"), "dbo");
+            options.ReplaceService<IModelCacheKeyFactory, ModelCacheKeyFactory>();
+
+            using (var database = new DbContext(options.Options))
             {
-
-
-                using (SqlConnection connection =
-                    new SqlConnection(configuration.GetConnectionString("ApplicationDBMaster")))
-                {
-
-                    connection.Open();
-
-                    await ExecuteCommand(connection, "DROP DATABASE [DynManifest]");
-
-                    await ExecuteCommand(connection, "CREATE DATABASE [DynManifest];ALTER DATABASE [DynManifest] SET RECOVERY SIMPLE;");
-
-                }
-
-
-
+                var creator = database.GetService<IRelationalDatabaseCreator>();
+                await creator.EnsureDeletedAsync();
+                await creator.CreateAsync();
             }
 
             var principalId = Guid.Parse("1b714972-8d0a-4feb-b166-08d93c6ae328");
@@ -447,6 +415,93 @@ namespace EAVFW.Extensions.DynamicManifest.UnitTests
 
             await PublishAsync(rootServiceProvider, formid); //Nothing happens here as version has not changed.
 
+        }
+
+        [TestMethod]
+        public async Task APublishedManifestGetsTablesInItsOwnSchema()
+        {
+            var (services, _, principal) = await Setup();
+            var manifest = new Document { Name = "manifest.json", Container = "manifests" };
+            await manifest.SaveJsonAsync(CreateManifest("name"));
+            var id = await CreateFormAsync(services, principal, new Form { Schema = "BK-001", Name = "Test Form", Manifest = manifest });
+
+            await PublishAsync(services, id);
+            CollectionAssert.AreEqual(new[] { "Id", "Name" }, await GetColumnsAsync(services, "BK-001", "Answers"));
+
+            await UpdateForm(services, principal, id, (form, ctx) =>
+            {
+                var document = ctx.Context.Find<Document>(form.ManifestId);
+                var version = JToken.Parse(document.LoadJsonAsync().GetAwaiter().GetResult().ToString())["version"];
+                var next = CreateManifest("name", "city");
+                next["version"] = version;
+                document.SaveJsonAsync(next).GetAwaiter().GetResult();
+            });
+            await PublishAsync(services, id);
+
+            CollectionAssert.AreEqual(new[] { "City", "Id", "Name" }, await GetColumnsAsync(services, "BK-001", "Answers"));
+        }
+
+        /// <summary>A row that no app has saved has a row version of zeros in PostgreSQL.</summary>
+        [TestMethod]
+        public async Task ADocumentWithoutARowVersionIsLoaded()
+        {
+            var (services, _, _) = await Setup();
+            using var scope = services.CreateScope();
+            var database = scope.ServiceProvider.GetRequiredService<EAVDBContext<DynamicContext>>();
+            var feature = scope.ServiceProvider.GetRequiredService<DynamicManifestContextFeature<DynamicContext, DynamicManifestContext<DynamicContext, Form, Document>, Form, Document>>();
+            var manifest = new Document { Id = Guid.NewGuid(), Name = "manifest.json", Container = "manifests", RowVersion = new byte[8] };
+            await manifest.SaveJsonAsync(CreateManifest("name"));
+            var form = new Form { Id = Guid.NewGuid(), Schema = "BK-001", Name = "Test Form", Manifest = manifest };
+            database.Context.Attach(form);
+
+            await feature.LoadAsync(database, form.Id, loadAllVersions: true);
+
+            Assert.AreEqual("1.0.0", feature.Version.ToString());
+        }
+
+        private static JObject CreateManifest(params string[] textAttributes)
+        {
+            var attributes = new JObject
+            {
+                ["Id"] = JObject.Parse("""{ "isPrimaryKey": true, "schemaName": "Id", "logicalName": "id", "type": { "type": "guid" } }""")
+            };
+
+            foreach (var name in textAttributes)
+            {
+                var schemaName = char.ToUpperInvariant(name[0]) + name[1..];
+                attributes[schemaName] = new JObject
+                {
+                    ["schemaName"] = schemaName,
+                    ["logicalName"] = name,
+                    ["type"] = new JObject { ["type"] = "string", ["maxLength"] = 100 }
+                };
+            }
+
+            return new JObject
+            {
+                ["version"] = "1.0.0",
+                ["entities"] = new JObject
+                {
+                    ["Answer"] = new JObject
+                    {
+                        ["pluralName"] = "Answers",
+                        ["schemaName"] = "Answer",
+                        ["logicalName"] = "answer",
+                        ["collectionSchemaName"] = "Answers",
+                        ["attributes"] = attributes
+                    }
+                }
+            };
+        }
+
+        private static async Task<string[]> GetColumnsAsync(IServiceProvider services, string schema, string table)
+        {
+            using var scope = services.CreateScope();
+            var connection = scope.ServiceProvider.GetRequiredService<DynamicContext>().Database.GetDbConnection();
+            await connection.OpenAsync();
+
+            var columns = await connection.GetSchemaAsync("Columns", new[] { null, schema, table });
+            return columns.Rows.Cast<DataRow>().Select(row => (string)row["column_name"]).OrderBy(name => name, StringComparer.Ordinal).ToArray();
         }
 
         private static async Task UpdateForm(IServiceProvider rootServiceProvider, ClaimsPrincipal prinpal, Guid? formid, Action<Form, EAVDBContext<DynamicContext>> change)
